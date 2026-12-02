@@ -30,11 +30,32 @@ class GnssSdrConfig:
     antenna: str = "RX2"          # puerto UHD (RX2 en B2xx; TX/RX no)
     subdevice: str = ""           # UHD: 'A:A', 'A:B' (B210 con 2 canales)
     file_path: str = ""           # source == file
-    sample_type: str = "ishort"   # file: ishort (sc16) | byte (rtl uint8) | gr_complex
+    sample_type: str = "ishort"   # file: ishort (sc16) | byte (int8 con signo; el uint8 de rtl_sdr debe restarse 128) | gr_complex
+    pll_bw_hz: float = 40.0       # ancho de banda del lazo de portadora; menor = menos ruido, sigue peor la dinámica
+    dll_bw_hz: float = 4.0        # ancho de banda del lazo de código
+    lo_offset_hz: float = 250e3   # rtlsdr: LO desplazado para sacar el pico de DC del Doppler 0
     pvt_rate_ms: int = 1000
     nmea_path: str = "nmea.log"
     channels: int = 8
     extra: dict[str, str] = field(default_factory=dict)
+
+
+def _input_filter(c: "GnssSdrConfig") -> list[str]:
+    """RTL-SDR: la señal queda a +lo_offset del LO; se traslada a banda base y el DC queda fuera."""
+    if c.source != "rtlsdr" or not c.lo_offset_hz:
+        return ["InputFilter.implementation=Pass_Through"]
+    return ["InputFilter.implementation=Freq_Xlating_Fir_Filter",
+            "InputFilter.input_item_type=gr_complex", "InputFilter.output_item_type=gr_complex",
+            "InputFilter.taps_item_type=float", "InputFilter.number_of_taps=5",
+            "InputFilter.number_of_bands=2",
+            "InputFilter.band1_begin=0.0", "InputFilter.band1_end=0.85",
+            "InputFilter.band2_begin=0.95", "InputFilter.band2_end=1.0",
+            "InputFilter.ampl1_begin=1.0", "InputFilter.ampl1_end=1.0",
+            "InputFilter.ampl2_begin=0.0", "InputFilter.ampl2_end=0.0",
+            "InputFilter.band1_error=1.0", "InputFilter.band2_error=1.0",
+            "InputFilter.filter_type=bandpass", "InputFilter.grid_density=16",
+            f"InputFilter.sampling_frequency={int(c.fs)}",
+            f"InputFilter.IF={int(c.lo_offset_hz)}", "InputFilter.decimation_factor=1"]
 
 
 def build_conf(c: GnssSdrConfig) -> str:
@@ -49,6 +70,9 @@ def build_conf(c: GnssSdrConfig) -> str:
     for v in (c.device_args, c.antenna, c.subdevice, c.file_path, c.nmea_path, c.sample_type):
         if "\n" in v or "\r" in v:
             raise ValueError("Valor de configuración inválido")
+    adapter = "Pass_Through"
+    if c.source == "file":
+        adapter = {"ishort": "Ishort_To_Complex", "byte": "Ibyte_To_Complex"}.get(c.sample_type, "Pass_Through")
     L = ["; Generado por TwoMice-DGPS. Solo recepción.", "[GNSS-SDR]",
          f"GNSS-SDR.internal_fs_sps={int(c.fs)}", ""]
     if c.source == "usrp":
@@ -72,7 +96,7 @@ def build_conf(c: GnssSdrConfig) -> str:
               f"SignalSource.osmosdr_args=rtl={int(c.rtl_index)}",
               "SignalSource.item_type=gr_complex",
               f"SignalSource.sampling_frequency={int(c.fs)}",
-              f"SignalSource.freq={int(sdr.L1_HZ)}",
+              f"SignalSource.freq={int(sdr.L1_HZ - c.lo_offset_hz)}",
               "SignalSource.AGC_enabled=false",
               f"SignalSource.gain={c.gain}",
               "SignalSource.dump=false"]
@@ -81,7 +105,7 @@ def build_conf(c: GnssSdrConfig) -> str:
             raise ValueError("Falta file_path")
         L += ["SignalSource.implementation=File_Signal_Source",
               f"SignalSource.filename={c.file_path}",
-              f"SignalSource.item_type={c.sample_type}",
+              f"SignalSource.item_type={'ibyte' if c.sample_type == 'byte' else c.sample_type}",
               f"SignalSource.sampling_frequency={int(c.fs)}",
               "SignalSource.repeat=false",
               "SignalSource.dump=false"]
@@ -89,25 +113,26 @@ def build_conf(c: GnssSdrConfig) -> str:
             L.append("SignalSource.enable_throttle_control=false")
     L += ["",
           "SignalConditioner.implementation=Signal_Conditioner",
-          "DataTypeAdapter.implementation=Pass_Through",
-          "InputFilter.implementation=Pass_Through",
+          f"DataTypeAdapter.implementation={adapter}",
+          *_input_filter(c),
           "Resampler.implementation=Pass_Through",
           "",
           f"Channels_1C.count={c.channels}",
-          f"Channels.in_acquisition={c.channels}",
+          "Channels.in_acquisition=1",
           "Channel.signal=1C",
           "",
           "Acquisition_1C.implementation=GPS_L1_CA_PCPS_Acquisition",
           "Acquisition_1C.item_type=gr_complex",
           "Acquisition_1C.coherent_integration_time_ms=1",
-          "Acquisition_1C.threshold=0.008",
+          "Acquisition_1C.pfa=0.001",
+          "Acquisition_1C.max_dwells=4",
           "Acquisition_1C.doppler_max=10000",
           "Acquisition_1C.doppler_step=250",
           "",
           "Tracking_1C.implementation=GPS_L1_CA_DLL_PLL_Tracking",
           "Tracking_1C.item_type=gr_complex",
-          "Tracking_1C.pll_bw_hz=40.0",
-          "Tracking_1C.dll_bw_hz=4.0",
+          f"Tracking_1C.pll_bw_hz={c.pll_bw_hz}",
+          f"Tracking_1C.dll_bw_hz={c.dll_bw_hz}",
           "",
           "TelemetryDecoder_1C.implementation=GPS_L1_CA_Telemetry_Decoder",
           "Observables.implementation=Hybrid_Observables",
@@ -181,7 +206,8 @@ class GnssSdrProcess:
         self.dir = Path(work_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.nmea_path = self.dir / "gnsssdr.nmea"
-        self.conf.nmea_path = str(self.nmea_path)
+        # gnss-sdr antepone "./" al nombre: se pasa relativo al cwd del proceso (= self.dir)
+        self.conf.nmea_path = self.nmea_path.name
         self.conf_path = self.dir / "gnss-sdr.conf"
         self.ingest = ingest or (lambda line: None)
         self.on_error = on_error or (lambda msg: None)
@@ -210,6 +236,10 @@ class GnssSdrProcess:
         try:
             for line in self.proc.stdout:
                 self.state.feed(line)
+                if "rtlsdr_read_async returned with" in line and not self._stop.is_set():
+                    # gnss-sdr no termina solo cuando el dongle falla por USB: se aborta y se informa
+                    self.on_error(f"El RTL-SDR dejó de entregar muestras (USB): {line.strip()}")
+                    self.proc.terminate()
                 if self._stop.is_set():
                     break
         except (ValueError, OSError):

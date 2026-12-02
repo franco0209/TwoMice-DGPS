@@ -4,6 +4,7 @@ const ICONS = {
   antena: <path d="M12 12v9M8 21h8M12 12a2 2 0 100-4 2 2 0 000 4zM7.5 6.5a6 6 0 000 7M16.5 6.5a6 6 0 010 7M4.7 4a10 10 0 000 12M19.3 4a10 10 0 010 12" />,
   adquisicion: <path d="M3 12h3l2.5-7 4 14 3-9 1.5 2H21" />,
   diferencial: <path d="M12 3v18M3 12h18M7 7l10 10M17 7L7 17" opacity=".9" />,
+  comparacion: <path d="M4 20V9M10 20V4M16 20v-8M22 20H2M4 9l6-5 6 8" />,
   informe: <path d="M7 3h7l5 5v13H7zM14 3v5h5M10 13h6M10 17h6" />,
 }
 

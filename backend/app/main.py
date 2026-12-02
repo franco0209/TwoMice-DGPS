@@ -1,9 +1,21 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from .routers import analysis, gps, reports, sdr, vna
 
-app = FastAPI(title="TwoMice-DGPS", version="1.0.0")
+@asynccontextmanager
+async def lifespan(_app):
+    yield
+    # Al apagar o recargar el backend se cierran los gnss-sdr de la sesión en curso; si no, quedan
+    # huérfanos reteniendo los dongles USB (un kill -9 no pasa por aquí).
+    s = gps.current_session()
+    if s is not None and s.state == "running":
+        s.stop()
+
+
+app = FastAPI(title="TwoMice-DGPS", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173"],

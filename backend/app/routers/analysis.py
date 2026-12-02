@@ -5,7 +5,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from ..services import acquisition as acq
-from ..services import dgps, report
+from ..services import dgps, fusion, report
 
 router = APIRouter(prefix="/api/analysis", tags=["analysis"])
 
@@ -91,6 +91,8 @@ def experiments():
             "id": m["id"], "mode": m.get("mode"), "epochs": m.get("epochs"),
             "ended_at": m.get("ended_at"), "error": m.get("error"),
             "has_truth": bool((m.get("sim") or {}).get("receivers")),
+            "maqueta": bool(m.get("MAQUETA")),
+            "fusion": bool(m.get("fusion")),
             "summary": None if a is None else {
                 "cep50_before": a["before"]["cep50"], "cep50_after": a["after"]["cep50"],
                 "cep95_before": a["before"]["cep95"], "cep95_after": a["after"]["cep95"],
@@ -106,6 +108,39 @@ def saved_result(session_id: str):
     if not p.exists():
         raise HTTPException(404, "Esa sesión aún no se ha analizado")
     return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _fusion_inputs(d):
+    meta = json.loads((d / "meta.json").read_text(encoding="utf-8")) if (d / "meta.json").exists() else {}
+    src, real = meta.get("fusion"), meta.get("ref_real")
+    if not src or not real:
+        raise HTTPException(422, "Esta sesión no tiene RINEX de los dos receptores (meta.fusion) ni posición de referencia")
+    return session_dir(src["ref_dir"]), session_dir(src["rover_dir"]), real
+
+
+@router.post("/sessions/{session_id}/fusion")
+def run_fusion(session_id: str, window: int = 100, n_boot: int = 1000):
+    """Fusiona los dos receptores a nivel de pseudorango, con y sin suavizado por portadora."""
+    d = session_dir(session_id)
+    ref_dir, rov_dir, real = _fusion_inputs(d)
+    try:
+        res = fusion.analyze(ref_dir, rov_dir, h=real["h"], lat0_deg=real["lat"], lon0_deg=real["lon"],
+                             window=min(max(window, 10), 600), n_boot=min(max(n_boot, 0), 5000))
+    except (fusion.FusionError, FileNotFoundError) as e:
+        raise HTTPException(422, str(e))
+    res["session"] = {"id": d.name, "ref_dir": ref_dir.name, "rover_dir": rov_dir.name}
+    (d / "fusion.json").write_text(json.dumps(res), encoding="utf-8")
+    return res
+
+
+@router.get("/sessions/{session_id}/fusion")
+def saved_fusion(session_id: str):
+    d = session_dir(session_id)
+    p = d / "fusion.json"
+    if p.exists():
+        return json.loads(p.read_text(encoding="utf-8"))
+    _fusion_inputs(d)                                   # 422 si la sesión no admite fusión
+    raise HTTPException(404, "La fusión aún no se calculó para esta sesión")
 
 
 @router.get("/sessions/{session_id}/export")

@@ -104,3 +104,63 @@ def test_api_upload_real_style_files(session):
     r = c.post("/api/analysis/upload", files={"ref_file": ("r.nmea", b""), "rover_file": ("m.nmea", b"")},
                data={"ref_lat": 0, "ref_lon": 0, "ref_h": 0})
     assert r.status_code == 422
+
+
+# ───────── fusión de receptores (pseudorangos + portadora) ─────────
+from pathlib import Path
+
+from app.services import fusion
+
+_RINEX = """     3.02           OBSERVATION DATA    G                   RINEX VERSION / TYPE
+                                                            END OF HEADER
+{body}"""
+
+
+def _rinex(tmp_path, rows):
+    out = []
+    for t, sats in rows:
+        out.append(f"> 2026 12 01 21 52 {t:010.7f}  0 {len(sats)}")
+        for prn, (p, ph, d, s) in sats.items():
+            out.append(f"G{prn:02d}{p:14.3f} 6{ph:14.3f} 6{d:14.3f} 6{s:14.3f}")
+    f = tmp_path / "x.26O"
+    f.write_text(_RINEX.format(body="\n".join(out) + "\n"))
+    return f
+
+
+def test_rinex_parse_and_hatch_removes_clock_drift_and_resets_on_slip(tmp_path):
+    rng = np.random.default_rng(0)
+    rows = []
+    for k in range(60):
+        sats = {}
+        for prn, (r0, rate) in {4: (2.4e7, 400.0), 6: (2.2e7, -300.0), 7: (2.3e7, 120.0), 9: (2.1e7, 50.0)}.items():
+            true = r0 + rate * k                                 # distancia verdadera
+            p = true + 60.0 * k + rng.normal(0, 5)               # código con ruido y deriva del reloj (60 m/s)
+            ph = (true + 60.0 * k) / fusion.LAM + (5000 if (prn == 4 and k >= 40) else 0)   # salto de ciclos en el PRN 4
+            sats[prn] = (p, ph, -(rate + 60.0) / fusion.LAM, 40.0)
+        rows.append((float(k), sats))
+    ep = fusion.read_rinex_obs(_rinex(tmp_path, [(t, s) for t, s in rows]))
+    assert len(ep) == 60 and set(next(iter(ep.values()))) == {4, 6, 7, 9}
+    sm = fusion.hatch_smooth(ep, window=50)
+    t = sorted(sm)
+    # el suavizado reduce el ruido del código (σ = 5 m) en la diferencia entre satélites (el modo común
+    # lo absorbe el reloj del receptor), respecto a su tendencia lineal
+    def jitter(col):
+        y = np.array([sm[x][7][col] - sm[x][6][col] for x in t])[15:39]
+        return (y - np.polyval(np.polyfit(np.arange(len(y)), y, 1), np.arange(len(y)))).std()
+    assert jitter(0) < 0.6 * jitter(2)
+    # la deriva del reloj (60 m/s) se resta: el pseudorango suavizado sigue la distancia verdadera (120 m/s)
+    assert abs(np.polyfit(np.arange(24), np.array([sm[x][7][0] - sm[x][6][0] for x in t])[15:39], 1)[0] - 420.0) < 3
+    assert sm[t[40]][4][1] == 1 and sm[t[50]][4][1] == 11        # reinicia en el salto de ciclos y vuelve a acumular
+    assert sm[t[50]][7][1] == 51
+
+
+def test_fusion_on_real_techo_session_beats_single_receiver():
+    root = Path(__file__).resolve().parents[2] / "data" / "sessions"
+    if not (root / "techo4-ant0").exists() or not (root / "techo4-ant1").exists():
+        pytest.skip("No están las grabaciones del techo")
+    r = fusion.analyze(root / "techo4-ant0", root / "techo4-ant1", h=2423.1,
+                       lat0_deg=-16.406356, lon0_deg=-71.524209, n_boot=100)
+    m = {x["key"]: x for x in r["methods"]}
+    assert r["epochs"] > 100
+    assert m["fused_raw"]["cep95"] < m["rover_raw"]["cep95"]          # promediar dos receptores independientes mejora
+    assert m["rover_smooth"]["cep95"] < m["rover_raw"]["cep95"]       # la portadora reduce el ruido del código

@@ -11,6 +11,10 @@ export const MODULES = [
     planned: ['Dispersión ENU con círculos CEP antes/después', 'RMSE, CEP50/95, 2DRMS y línea base', 'Filtro de satélites comunes entre receptores'],
   },
   {
+    id: 'comparacion', label: 'Comparación', ready: true,
+    subtitle: 'La medición con un receptor y luego con dos: cuánto mejora el diferencial',
+  },
+  {
     id: 'informe', label: 'Informe', ready: true,
     subtitle: 'Experimentos y exportación de resultados',
     planned: ['Historial de experimentos', 'Exportación CSV/JSON', 'Informe PDF'],

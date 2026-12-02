@@ -135,7 +135,8 @@ def test_build_conf():
     assert "freq=1575420000" in t and "PVT.nmea_dump_filename=/t/n.nmea" in t
     assert "Osmosdr_Signal_Source" in gnsssdr.build_conf(gnsssdr.GnssSdrConfig(source="rtlsdr"))
     f = gnsssdr.build_conf(gnsssdr.GnssSdrConfig(source="file", file_path="/d/x.dat", sample_type="byte"))
-    assert "File_Signal_Source" in f and "item_type=byte" in f
+    assert "File_Signal_Source" in f and "item_type=ibyte" in f and "Ibyte_To_Complex" in f
+    assert "Ishort_To_Complex" in gnsssdr.build_conf(gnsssdr.GnssSdrConfig(source="file", file_path="/d/x.dat"))
     with pytest.raises(ValueError):
         gnsssdr.build_conf(gnsssdr.GnssSdrConfig(source="file"))
     with pytest.raises(ValueError):
@@ -217,3 +218,34 @@ def test_api_endpoints(monkeypatch):
     r = c.post("/api/gps/sessions", json={"mode": "sdr", "sdr_ref": {"source": "file", "file_path": "/no/existe"},
                                           "sdr_rover": {"source": "file", "file_path": "/no/existe"}})
     assert r.status_code == 422 and "no existe" in r.json()["detail"]
+
+
+def test_backend_shutdown_stops_running_sdr_session(tmp_path):
+    """Al apagar el backend no deben quedar gnss-sdr huérfanos reteniendo los dongles."""
+    import subprocess
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.routers import gps
+    script = tmp_path / "long.py"
+    script.write_text("import time\nprint('start', flush=True)\ntime.sleep(60)\n")
+
+    def popen(argv, **kw):
+        return subprocess.Popen([sys.executable, str(script)], **kw)
+
+    s = acq.AcquisitionSession("sdr", ["ref", "rover"], out_dir=tmp_path)
+    s.start_sdr({k: gnsssdr.GnssSdrConfig(source="rtlsdr") for k in ("ref", "rover")}, popen=popen)
+    procs = [p.proc for p in s.procs.values()]
+    gps._current = s
+    try:
+        with TestClient(app):
+            assert all(p.poll() is None for p in procs)
+        for _ in range(60):
+            if all(p.poll() is not None for p in procs):
+                break
+            time.sleep(0.1)
+        assert all(p.poll() is not None for p in procs)
+    finally:
+        gps._current = None
+        for p in procs:
+            if p.poll() is None:
+                p.kill()

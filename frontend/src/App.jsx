@@ -5,6 +5,7 @@ import { useAcquisition } from './hooks/useAcquisition.js'
 import AcquisitionView from './views/AcquisitionView.jsx'
 import AntennaView from './views/AntennaView.jsx'
 import DifferentialView from './views/DifferentialView.jsx'
+import ComparisonView from './views/ComparisonView.jsx'
 import ReportView from './views/ReportView.jsx'
 
 function useTheme() {
@@ -56,6 +57,8 @@ export default function App() {
             <AcquisitionView acq={acq} onNavigate={setView} />
           ) : view === 'diferencial' ? (
             <DifferentialView result={dgps} setResult={setDgps} />
+          ) : view === 'comparacion' ? (
+            <ComparisonView result={dgps} />
           ) : (
             <ReportView result={dgps} units={units} />
           )}

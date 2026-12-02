@@ -130,6 +130,8 @@ def analyze(ref_eps: list[dict], rov_eps: list[dict], *,
         "accuracy": accuracy,
         "ref_known": list(ref_known),
         "rover_truth": list(rover_truth) if accuracy else None,
+        # centro de la nube del móvil (verdad o, sin ella, la media) en ENU respecto a ref_known, para el mapa
+        "center_enu": [float(rov_true[0]), float(rov_true[1])],
         "epochs": {
             "ref_fix": len(ref), "rover_fix": len(rov), "simultaneous": len(common_t),
             "same_sats": len(same_t), "discarded": len(common_t) - len(same_t),
