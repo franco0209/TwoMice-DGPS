@@ -39,6 +39,15 @@ METHODS = (
     ("rover_smooth", "1 receptor (móvil) + portadora", (1,), True),
     ("fused_smooth", "2 receptores fusionados + portadora", (0, 1), True),
 )
+# Diferenciales (referencia → móvil). La "posición conocida" de la referencia es la mediana de sus
+# propias soluciones (no hay verdad independiente).
+DIFF_METHODS = (
+    # clave, etiqueta, usa portadora
+    ("diff_pos", "Diferencial en posición", False),
+    ("diff_pr", "Diferencial en pseudorango", False),
+    ("diff_pr_smooth", "Diferencial en pseudorango + portadora", True),
+    ("diff_pr_filt", "Diferencial + portadora, corrección promediada 60 s", True),
+)
 BASELINE = "rover_raw"
 
 
@@ -230,6 +239,30 @@ def solve_position(obs: list[tuple[int, int, float, float]], tow: float, ephs: d
     return float(lat), float(lon), float(np.sqrt(np.mean((y - a @ dx) ** 2)))
 
 
+def pseudorange_corrections(obs: list[tuple[int, float]], tow: float, ephs: dict, iono: dict,
+                            h: float, lat_ref: float, lon_ref: float) -> dict[int, float]:
+    """Error de cada pseudorango de la referencia respecto a lo que predice su posición conocida,
+    sin la parte común a todos los satélites (el reloj de la referencia). obs = [(prn, pseudorango)]."""
+    rx = _ecef(lat_ref, lon_ref, h)
+    sl, cl, so, co = np.sin(lat_ref), np.cos(lat_ref), np.sin(lon_ref), np.cos(lon_ref)
+    east, north = np.array([-so, co, 0.0]), np.array([-sl * co, -sl * so, cl])
+    up = np.array([cl * co, cl * so, sl])
+    res = {}
+    for prn, p in obs:
+        t_tx = tow - p / C
+        sat, dts = _sat_state(ephs[prn], t_tx)
+        th = OMEGA_E * float(np.linalg.norm(sat - rx)) / C
+        sat_r = np.array([[np.cos(th), np.sin(th), 0], [-np.sin(th), np.cos(th), 0], [0, 0, 1]]) @ sat
+        d = sat_r - rx
+        rho = float(np.linalg.norm(d))
+        u = d / rho
+        atm = C * _klobuchar(iono, lat_ref, lon_ref, np.arctan2(float(u @ east), float(u @ north)),
+                             np.arcsin(float(u @ up)), t_tx) + _tropo(np.arcsin(float(u @ up)), h)
+        res[prn] = p + C * dts - atm - rho
+    common = float(np.mean(list(res.values())))
+    return {k: v - common for k, v in res.items()}
+
+
 # ───────────────────────── análisis ─────────────────────────
 
 def analyze(ref_dir: Path, rover_dir: Path, *, h: float, lat0_deg: float, lon0_deg: float,
@@ -243,6 +276,7 @@ def analyze(ref_dir: Path, rover_dir: Path, *, h: float, lat0_deg: float, lon0_d
     lat0, lon0 = np.radians(lat0_deg), np.radians(lon0_deg)
     pos: dict[str, list] = {k: [] for k, *_ in METHODS}
     times, cn0 = [], {0: [], 1: []}
+    used: list[tuple[float, list[int]]] = []
     for t in sorted(set(s[0]) & set(s[1])):
         prns = [p for p in s[0][t] if p in s[1][t] and p in ephs
                 and s[0][t][p][1] >= min_smooth and s[1][t][p][1] >= min_smooth]
@@ -261,41 +295,75 @@ def analyze(ref_dir: Path, rover_dir: Path, *, h: float, lat0_deg: float, lon0_d
         for k, v in row.items():
             pos[k].append(v)
         times.append(t)
+        used.append((t, prns))
         for r in (0, 1):
             cn0[r].append(np.mean([s[r][t][p][3] for p in prns]))
     if len(times) < 20:
         raise FusionError(f"Solo {len(times)} épocas simultáneas con ≥4 satélites comunes y portadora estable")
+
+    # ── diferenciales, en las mismas épocas
+    ref_xy = np.array(pos["ref_raw"])
+    med = np.median(ref_xy, axis=0)
+    lat_ref = lat0 + med[1] / 6364000.0
+    lon_ref = lon0 + med[0] / (A_E * np.cos(lat0))
+    pos["diff_pos"] = (np.array(pos["rover_raw"]) - (ref_xy - med)).tolist()
+    history: dict[int, list[tuple[float, float]]] = {}
+    for key in ("diff_pr", "diff_pr_smooth", "diff_pr_filt"):
+        pos[key] = []
+    for t, prns in used:
+        tow = t % 604800
+        corr = {sm: pseudorange_corrections([(p, s[0][t][p][0 if sm else 2]) for p in prns],
+                                            tow, ephs, iono, h, lat_ref, lon_ref) for sm in (False, True)}
+        for p, v in corr[True].items():
+            history[p] = [(a, b) for a, b in history.get(p, []) if t - a < 60] + [(t, v)]
+        filt = {p: float(np.mean([b for _, b in history[p]])) for p in prns}
+        for key, sm, c in (("diff_pr", False, corr[False]), ("diff_pr_smooth", True, corr[True]),
+                           ("diff_pr_filt", True, filt)):
+            obs = [(1, p, s[1][t][p][0 if sm else 2] - c[p], 10 ** (s[1][t][p][3] / 10) / 1e4) for p in prns]
+            la, lo, _ = solve_position(obs, tow, ephs, iono, h, lat0, lon0)
+            pos[key].append([(lo - lon0) * A_E * np.cos(lat0), (la - lat0) * 6364000.0])
 
     err = {}
     for k, v in pos.items():
         a = np.array(v)
         err[k] = np.column_stack([a - np.median(a, axis=0), np.zeros(len(a))])   # precisión: respecto a la mediana
     n = len(times)
-    rng = np.random.default_rng(seed)
-    boot_idx = [stats.block_bootstrap_indices(n, min(block, n), rng) for _ in range(n_boot)]
 
     def cep95(e):
         return float(np.percentile(np.hypot(e[:, 0], e[:, 1]), 95))
 
     base = err[BASELINE]
-    base_boot = np.array([cep95(base[i]) for i in boot_idx])
+    base_cep95 = stats.horizontal_metrics(base)["cep95"]
     methods = []
     step = max(1, n // max_series)
-    for key, label, rxs, smooth in METHODS:
+    table = [(k, label, list(rxs), sm, "single" if len(rxs) == 1 else "fusion") for k, label, rxs, sm in METHODS]
+    table += [(k, label, [0, 1], sm, "differential") for k, label, sm in DIFF_METHODS]
+    for key, label, rxs, smooth, family in table:
         m = stats.horizontal_metrics(err[key])
-        row = {"key": key, "label": label, "receivers": list(rxs), "carrier": smooth,
+        row = {"key": key, "label": label, "family": family, "receivers": rxs, "carrier": smooth,
                "cep50": m["cep50"], "cep95": m["cep95"], "rmse_h": m["rmse_h"],
                "std_e": m["std_e"], "std_n": m["std_n"],
                "series": err[key][::step, :2].round(2).tolist()}
-        if key != BASELINE:
-            boot = np.array([cep95(err[key][i]) for i in boot_idx])
-            imp = 100.0 * (1 - boot / base_boot)
-            row["improvement_cep95"] = 100.0 * (1 - m["cep95"] / stats.horizontal_metrics(base)["cep95"])
+        if key != BASELINE and n_boot > 0:
+            blk = min(n, max(block, stats.default_block_len(base), stats.default_block_len(err[key])))
+            rng = np.random.default_rng(seed)
+            imp = []
+            for _ in range(n_boot):
+                i = stats.block_bootstrap_indices(n, blk, rng)
+                imp.append(100.0 * (1 - cep95(err[key][i]) / cep95(base[i])))
+            row["block_s"] = blk
             row["improvement_ci"] = [float(np.percentile(imp, 2.5)), float(np.percentile(imp, 97.5))]
+        if key != BASELINE:
+            row["improvement_cep95"] = 100.0 * (1 - m["cep95"] / base_cep95)
         methods.append(row)
+    corr_en = {name: [float(np.corrcoef(err[a][:, i], err[b][:, i])[0, 1]) for i in (0, 1)]
+               for name, a, b in (("code", "ref_raw", "rover_raw"),)}
     return {
-        "epochs": n, "baseline": BASELINE, "height": h, "window_s": window, "block_s": min(block, n),
+        "epochs": n, "baseline": BASELINE, "height": h, "center": [lat0_deg, lon0_deg], "window_s": window, "block_s": min(block, n),
         "n_boot": n_boot, "mean_cn0": {"ref": float(np.mean(cn0[0])), "rover": float(np.mean(cn0[1]))},
-        "methods": methods,
+        "methods": methods, "correlation_ref_rover": corr_en["code"],
+        "ref_series": err["ref_raw"][::step, :2].round(2).tolist(),
+        "t_s": [float(t - times[0]) for t in times[::step]],
+        "cn0_series": {"ref": [round(float(v), 2) for v in cn0[0][::step]], "rover": [round(float(v), 2) for v in cn0[1][::step]]},
         "note": "Precisión (dispersión respecto a la mediana de cada método), no exactitud.",
     }

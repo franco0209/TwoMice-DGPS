@@ -1,10 +1,15 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import Plot from './Plot.jsx'
+import MapPanel from './MapPanel.jsx'
 
 const f = (v, d = 1) => (v == null || Number.isNaN(v) ? '—' : v.toFixed(d))
 const COLOR = {
   rover_raw: '#f59e0b', ref_raw: '#9aa3b2', fused_raw: '#10b981', rover_smooth: '#8b5cf6', fused_smooth: '#2563eb',
+  diff_pos: '#ef4444', diff_pr: '#f87171', diff_pr_smooth: '#db2777', diff_pr_filt: '#be185d',
 }
+
+const STEPS = [['uno', '1 · Un receptor'], ['fusion', '2 · Fusión de dos'], ['portadora', '3 · Con portadora']]
+const FUSION_ORDER = { uno: ['rover_raw'], fusion: ['rover_raw', 'fused_raw'], portadora: ['rover_raw', 'fused_raw', 'fused_smooth'] }
 
 const circle = (r, color, name, dash) => {
   const t = Array.from({ length: 121 }, (_, i) => (i * 2 * Math.PI) / 120)
@@ -21,6 +26,15 @@ async function call(path, method = 'GET') {
 export default function FusionPanel({ sessionId }) {
   const [st, setSt] = useState({ id: null, state: 'loading', data: null, msg: '' }) // loading | ready | pending | na | busy | error
   const [show, setShow] = useState('fused_smooth')
+  const [step, setStep] = useState('uno')
+  const [playing, setPlaying] = useState(false)
+  const timers = useRef([])
+  useEffect(() => () => timers.current.forEach(clearTimeout), [])
+  const stop = () => { timers.current.forEach(clearTimeout); timers.current = []; setPlaying(false) }
+  const play = () => {
+    stop(); setPlaying(true); setStep('uno')
+    timers.current = [setTimeout(() => setStep('fusion'), 3500), setTimeout(() => { setStep('portadora'); setPlaying(false) }, 7500)]
+  }
   const cur = st.id === sessionId ? st : { id: sessionId, state: 'loading', data: null, msg: '' }
 
   useEffect(() => {
@@ -75,6 +89,7 @@ export default function FusionPanel({ sessionId }) {
   const sel = d.methods.find((m) => m.key === show) || d.methods[0]
   const rmax = Math.max(base.cep95, sel.cep95, ...base.series.map(([e, n]) => Math.hypot(e, n)), ...sel.series.map(([e, n]) => Math.hypot(e, n))) * 1.12
   const pts = (m, op) => ({ x: m.series.map((p) => p[0]), y: m.series.map((p) => p[1]), mode: 'markers', name: m.label, marker: { size: 5, color: COLOR[m.key], opacity: op } })
+  const lead = d.methods.find((m) => m.key === { uno: 'rover_raw', fusion: 'fused_raw', portadora: 'fused_smooth' }[step])
   const best = d.methods.reduce((a, b) => (b.cep95 < a.cep95 ? b : a))
   const fusedSm = d.methods.find((m) => m.key === 'fused_smooth')
   const roverSm = d.methods.find((m) => m.key === 'rover_smooth')
@@ -90,6 +105,41 @@ export default function FusionPanel({ sessionId }) {
         </p>
       </section>
 
+      <section className="card">
+        <div className="ctrl-head">
+          <div className="seg">
+            {STEPS.map(([k, l]) => <button key={k} className={step === k ? 'on' : ''} onClick={() => { stop(); setStep(k) }}>{l}</button>)}
+          </div>
+          <div className="ctrl-actions">
+            <button className={`btn-primary${playing ? ' stop' : ''}`} onClick={playing ? stop : play}>{playing ? 'Detener' : '▶ Reproducir'}</button>
+          </div>
+        </div>
+        <div style={{ position: 'relative' }}>
+          <MapPanel fusion={d} step={step} height={500} />
+          <div className="map-badge">
+            {(FUSION_ORDER[step]).map((k) => {
+              const m = d.methods.find((x) => x.key === k)
+              return (
+                <div key={k} style={{ color: COLOR[k] }}>
+                  <strong>{f(m.cep95)} m</strong> <span>{m.label}</span>
+                </div>
+              )
+            })}
+            {step !== 'uno' && (
+              <div className="map-gain">
+                el área de error baja un <strong>{f(100 * (1 - (lead.cep95 / base.cep95) ** 2), 0)} %</strong>
+                {' '}(radio −{f(lead.improvement_cep95, 0)} %)
+              </div>
+            )}
+          </div>
+        </div>
+        <p className="muted note">
+          Cada punto es una lectura de la posición (una por segundo) con el equipo quieto; el círculo contiene el 95 %. La escala es la misma en los tres pasos.
+          Todas las nubes están centradas en su propia mediana: se compara <strong>cuánto se dispersan</strong>, no dónde caen respecto a la posición verdadera.
+          Mapa © colaboradores de OpenStreetMap.
+        </p>
+      </section>
+
       <div className="kpis">
         <div className="kpi"><span>1 receptor · CEP95</span><strong style={{ color: COLOR.rover_raw }}>{f(base.cep95)} m</strong><small>punto de partida (el móvil solo)</small></div>
         <div className="kpi"><span>Fusión de las dos · CEP95</span><strong style={{ color: COLOR.fused_raw }}>{f(d.methods.find((m) => m.key === 'fused_raw').cep95)} m</strong>
@@ -99,14 +149,14 @@ export default function FusionPanel({ sessionId }) {
         <div className="kpi"><span>Épocas</span><strong>{d.epochs}</strong><small>C/N0 medio ref {f(d.mean_cn0.ref, 0)} · móvil {f(d.mean_cn0.rover, 0)} dB-Hz</small></div>
       </div>
 
-      <div className="grid2">
+      <div className="fusion-charts">
         <section className="card">
           <h2>CEP95 por método (m)</h2>
           <Plot
             data={[{ type: 'bar', orientation: 'h', y: d.methods.map((m) => m.label), x: d.methods.map((m) => m.cep95),
               marker: { color: d.methods.map((m) => COLOR[m.key]) }, text: d.methods.map((m) => `${f(m.cep95)} m`), textposition: 'outside' }]}
-            layout={{ margin: { l: 230, r: 40, t: 10, b: 40 }, xaxis: { title: { text: 'm (menor es mejor)' }, rangemode: 'tozero' }, yaxis: { autorange: 'reversed' }, showlegend: false }}
-            height={330}
+            layout={{ margin: { l: 320, r: 20, t: 35, b: 45 }, xaxis: { title: { text: 'm (menor es mejor)' }, range: [0, Math.max(...d.methods.map((m) => m.cep95)) * 1.15] }, yaxis: { autorange: 'reversed' }, showlegend: false }}
+            height={420}
           />
           <p className="muted note">Dispersión alrededor de la mediana de cada método, sobre las mismas {d.epochs} épocas. Es <strong>precisión</strong>, no exactitud.</p>
         </section>
@@ -121,8 +171,8 @@ export default function FusionPanel({ sessionId }) {
           </div>
           <Plot
             data={[pts(base, 0.4), pts(sel, 0.7), circle(base.cep95, COLOR[base.key], `CEP95 ${f(base.cep95)} m`, 'dash'), circle(sel.cep95, COLOR[sel.key], `CEP95 ${f(sel.cep95)} m`, 'dash')]}
-            layout={{ xaxis: { title: { text: 'Este (m)' }, range: [-rmax, rmax] }, yaxis: { title: { text: 'Norte (m)' }, range: [-rmax, rmax], scaleanchor: 'x' } }}
-            height={330}
+            layout={{ legend: { orientation: 'v', x: 1.02, y: 1 }, xaxis: { title: { text: 'Este (m)' }, range: [-rmax, rmax] }, yaxis: { title: { text: 'Norte (m)' }, range: [-rmax, rmax], scaleanchor: 'x' } }}
+            height={420}
           />
         </section>
       </div>
@@ -140,12 +190,13 @@ export default function FusionPanel({ sessionId }) {
           </tbody>
         </table>
         <p>
-          <strong>Lectura.</strong> Promediar dos antenas con ruido independiente reduce el error cerca de lo esperado (√2 ≈ 29 %), y la portadora aporta la
-          mayor parte de la ganancia. El mejor método aquí es <strong>{best.label}</strong> ({f(best.cep95)} m).
-          {roverSm && fusedSm && fusedSm.cep95 >= roverSm.cep95 && ' Con portadora, la segunda antena no mejora a la antena sola: la referencia es más débil y aporta ruido.'}
+          <strong>Lectura.</strong> Restar sin portadora (en posición o en pseudorango) empeora, porque el ruido de cada receptor es independiente
+          (correlación Este/Norte {f(d.correlation_ref_rover?.[0], 2)} / {f(d.correlation_ref_rover?.[1], 2)}). Promediar las dos antenas mejora y la
+          fase de portadora aporta la mayor ganancia. El menor CEP95 en esta sesión es <strong>{best.label}</strong> ({f(best.cep95)} m); compárelo con
+          «1 receptor + portadora» ({f(roverSm?.cep95)} m) antes de atribuirlo a la segunda antena.
         </p>
         <p className="muted">
-          Límites: intervalos por bootstrap de bloques de {d.block_s} s (las épocas consecutivas están correlacionadas); la altura se fija en {f(d.height, 1)} m
+          Límites: intervalos por bootstrap de bloques (≥{d.block_s} s; con ventanas de suavizado largas pueden ser optimistas); la altura se fija en {f(d.height, 1)} m
           y no se mide exactitud (sin posición verdadera, no se ve el sesgo común como la atmósfera); dos antenas en el mismo punto, sin línea base.
         </p>
       </section>

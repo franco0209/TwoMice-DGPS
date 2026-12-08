@@ -22,8 +22,12 @@ const pin = (color, text) => L.divIcon({
   </div>`,
 })
 
-/** Mapa OpenStreetMap con la nube de posiciones del móvil: 1 receptor vs. diferencial. */
-export default function MapPanel({ data, step, height = 460 }) {
+const FUSION_COLOR = { rover_raw: '#f59e0b', fused_raw: '#10b981', fused_smooth: '#2563eb' }
+// pasos del mapa de fusión: qué métodos se dibujan (el último es el protagonista; los anteriores quedan como fantasma)
+const FUSION_STEPS = { uno: ['rover_raw'], fusion: ['rover_raw', 'fused_raw'], portadora: ['rover_raw', 'fused_raw', 'fused_smooth'] }
+
+/** Mapa OpenStreetMap. `data`+`step`: 1 receptor vs. diferencial. `fusion`+`step`: 1 receptor vs. fusión vs. fusión+portadora. */
+export default function MapPanel({ data, fusion, step, height = 460 }) {
   const el = useRef(null)
   const map = useRef(null)
   const layer = useRef(null)
@@ -37,11 +41,36 @@ export default function MapPanel({ data, step, height = 460 }) {
       maxZoom: 19,
       attribution: '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a>',
     }).addTo(map.current)
+    L.control.scale({ metric: true, imperial: false, position: 'bottomleft' }).addTo(map.current)
     layer.current = L.layerGroup().addTo(map.current)
     const ro = new ResizeObserver(() => map.current?.invalidateSize())
     ro.observe(el.current)
     return () => { ro.disconnect(); map.current.remove(); map.current = null }
   }, [])
+
+  useEffect(() => {
+    if (!map.current || !fusion) return
+    const [lat0, lon0] = fusion.center
+    const LL = makeLL(lat0, lon0)
+    const g = layer.current
+    g.clearLayers()
+    const by = Object.fromEntries(fusion.methods.map((m) => [m.key, m]))
+    const keys = FUSION_STEPS[step] || FUSION_STEPS.uno
+    keys.forEach((k, i) => {
+      const m = by[k], color = FUSION_COLOR[k], lead = i === keys.length - 1
+      m.series.forEach(([e, n]) =>
+        L.circleMarker(LL(e, n), { radius: lead ? 3.8 : 3, color, weight: 0, fillColor: color, fillOpacity: lead ? 0.8 : 0.22 }).addTo(g))
+      L.circle([lat0, lon0], { radius: m.cep95, color, weight: lead ? 2.5 : 1.3, dashArray: lead ? null : '6 5',
+        fillColor: color, fillOpacity: lead ? 0.12 : 0, interactive: false }).addTo(g)
+    })
+    L.marker([lat0, lon0], { icon: pin('#0f9d6b', 'Mediana (no es la posición verdadera)'), interactive: false }).addTo(g)
+    const key = `fusion|${fusion.session?.id}|${fusion.methods.map((m) => m.cep95).join(',')}`
+    if (fitted.current !== key) {
+      fitted.current = key
+      const r = Math.max(...fusion.methods.filter((m) => FUSION_STEPS.portadora.includes(m.key)).map((m) => m.cep95), 5) * 1.3
+      map.current.fitBounds(L.latLngBounds([LL(-r, -r), LL(r, r)]), { padding: [24, 24], maxZoom: 19, animate: false })
+    }
+  }, [fusion, step])
 
   useEffect(() => {
     if (!map.current || !data) return
@@ -79,7 +108,7 @@ export default function MapPanel({ data, step, height = 460 }) {
     if (d > 0.5) {
       L.polyline([refLL, center], { color: GREY, weight: 2, dashArray: '4 6', interactive: false }).addTo(g)
     }
-    L.marker(refLL, { icon: pin('#0f9d6b', 'Referencia (posición conocida)'), interactive: false }).addTo(g)
+    L.marker(refLL, { icon: pin('#0f9d6b', 'Referencia (posición de entrada)'), interactive: false }).addTo(g)
     if (d > 8) {
       L.marker(center, { icon: pin(GREY, data.accuracy ? 'Posición verdadera del móvil' : 'Centro de las lecturas del móvil'), interactive: false }).addTo(g)
     }

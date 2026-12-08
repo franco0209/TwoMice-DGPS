@@ -8,6 +8,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
+from ..services import offline
 from ..services import acquisition as acq
 
 router = APIRouter(prefix="/api/gps", tags=["gps"])
@@ -118,6 +119,8 @@ def start(body: StartBody):
             iono_zenith_m=p.iono_zenith_m, mp_sigma_m=p.mp_sigma_m, elev_mask=p.elev_mask)
         s.start_sim(cfg, body.duration_s, body.speed)
     elif body.mode == "sdr":
+        if offline.JOB.busy:
+            raise HTTPException(409, "Hay una grabación/procesamiento offline en curso (usa los SDR)")
         s = start_sdr_session(body)
     else:
         if not (body.ref and body.rover):

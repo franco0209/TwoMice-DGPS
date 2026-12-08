@@ -7,6 +7,7 @@ import AntennaView from './views/AntennaView.jsx'
 import DifferentialView from './views/DifferentialView.jsx'
 import ComparisonView from './views/ComparisonView.jsx'
 import ReportView from './views/ReportView.jsx'
+import OfflineCapture from './components/OfflineCapture.jsx'
 
 function useTheme() {
   const [theme, setTheme] = useState(() => {
@@ -54,7 +55,10 @@ export default function App() {
           {view === 'antena' ? (
             <AntennaView units={units} setUnits={setUnits} />
           ) : view === 'adquisicion' ? (
-            <AcquisitionView acq={acq} onNavigate={setView} />
+            <>
+              <OfflineCapture onOpen={(res) => { setDgps(res); setView('comparacion') }} />
+              <AcquisitionView acq={acq} onNavigate={setView} />
+            </>
           ) : view === 'diferencial' ? (
             <DifferentialView result={dgps} setResult={setDgps} />
           ) : view === 'comparacion' ? (
